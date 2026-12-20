@@ -1,0 +1,40 @@
+name: Release 1.2 APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply source update
+        run: |
+          tr -d '\n' < .release-tmp/patch.b64 | base64 -d | gunzip > /tmp/change.patch
+          sha256sum /tmp/change.patch
+          git apply --whitespace=nowarn /tmp/change.patch
+          git config user.name "PulsePlay Bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/build.gradle app/src/main/java/com/freebuff/pulseplay/BeatAnalyzer.java app/src/main/java/com/freebuff/pulseplay/SongPlayer.java app/src/main/java/com/freebuff/pulseplay/MainActivity.java
+          git commit -m "Add full-music vibration mode and BEATS/MUSIC switch (v1.2)"
+          git push origin HEAD:main
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Build signed release APK
+        run: |
+          mkdir -p keystore
+          keytool -genkeypair -keystore keystore/pulseplay-release.jks -alias pulseplay -keyalg RSA -keysize 2048 -validity 10000 -storepass pulseplay2026 -keypass pulseplay2026 -dname "CN=PulsePlay, OU=Personal, O=PulsePlay, L=Local, ST=Local, C=US"
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk PulsePlay.apk
+          sha256sum PulsePlay.apk
+      - name: Publish release v1.2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.2 --repo "$GITHUB_REPOSITORY" --target main --title "PulsePlay 1.2" --notes "Full-music vibration mode. Pick an audio file and the vibration now follows the whole song, not only the beats. New BEATS / MUSIC switch to choose the vibration style. Loudness drives the motor amplitude. Put the phone on a table to make it louder. Signed with a new key: uninstall 1.1 before you install 1.2."
+          gh release upload v1.2 PulsePlay.apk --repo "$GITHUB_REPOSITORY" --clobber
