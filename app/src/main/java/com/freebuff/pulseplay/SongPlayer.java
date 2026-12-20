@@ -42,6 +42,14 @@ public final class SongPlayer {
     private static final long AUDIO_LOOKAHEAD_MS = 25L;
     private static final long AUDIO_TICK_MS = 8L;
 
+    /** Each beat of the track makes one pulse. */
+    public static final int VIBE_BEATS = 0;
+    /** The vibration follows the loudness of the whole music, like a small speaker. */
+    public static final int VIBE_MUSIC = 1;
+    private static final long MUSIC_FRAME_MS = 20L;
+    private static final int MUSIC_CHUNK_FRAMES = 100; // 2 seconds of music in one waveform
+    private static final long MUSIC_VISUAL_MS = 85L;
+
     private final Object audioLock = new Object();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Listener listener;
@@ -61,6 +69,10 @@ public final class SongPlayer {
     private volatile boolean audioMode = false;
     private Uri audioUri;
     private List<Beat> audioBeats = Collections.emptyList();
+    private volatile int vibeMode = VIBE_BEATS;
+    private int[] audioEnvelope = new int[0];
+    private int nextChunkFrame = -1;
+    private long lastMusicVisualMs = 0L;
     private volatile long audioDurationMs = 0L;
     private MediaPlayer mediaPlayer;
     private boolean mediaPrepared = false;
@@ -76,6 +88,8 @@ public final class SongPlayer {
         public void run() {
             List<Beat> due = null;
             boolean reachedEnd = false;
+            float musicStrength = -1f;
+            int musicVisualAmplitude = 0;
             synchronized (audioLock) {
                 if (!audioMode || state != State.PLAYING || mediaPlayer == null) {
                     return;
@@ -87,12 +101,32 @@ public final class SongPlayer {
                     position = (int) lastAudioPositionMs;
                 }
                 if (position < lastAudioPositionMs - 250L) {
-                    // The position jumped backwards. Do not replay beats that already passed.
+                    // The position jumped backwards. Start the vibration again from here.
                     nextBeatIndex = firstBeatAtOrAfter(position);
+                    nextChunkFrame = -1;
+                    cancelVibration();
                 }
                 lastAudioPositionMs = position;
                 if (position >= audioDurationMs) {
                     reachedEnd = true;
+                } else if (vibeMode == VIBE_MUSIC) {
+                    int envLength = audioEnvelope == null ? 0 : audioEnvelope.length;
+                    int frame = envelopeFrameAt(position);
+                    if (nextChunkFrame < 0) {
+                        nextChunkFrame = frame;
+                    }
+                    if (nextChunkFrame < envLength
+                            && nextChunkFrame * MUSIC_FRAME_MS <= position) {
+                        nextChunkFrame = startMusicChunk(nextChunkFrame);
+                    }
+                    long now = SystemClock.uptimeMillis();
+                    if (now - lastMusicVisualMs >= MUSIC_VISUAL_MS) {
+                        lastMusicVisualMs = now;
+                        int amp = frame < envLength ? audioEnvelope[frame] : 0;
+                        musicStrength = amp / 255f;
+                        musicVisualAmplitude = hasAmplitude
+                                ? amp : Math.round(120 + 135 * musicStrength);
+                    }
                 } else {
                     while (nextBeatIndex < audioBeats.size()
                             && audioBeats.get(nextBeatIndex).timeMs <= position + AUDIO_LOOKAHEAD_MS) {
@@ -110,6 +144,15 @@ public final class SongPlayer {
                 for (Beat beat : due) {
                     triggerBeat(beat);
                 }
+            }
+            if (musicStrength >= 0f) {
+                final float s = musicStrength;
+                final int visual = musicVisualAmplitude;
+                handler.post(() -> {
+                    if (audioMode && state == State.PLAYING && vibeMode == VIBE_MUSIC) {
+                        listener.onBeat(s, visual);
+                    }
+                });
             }
             if (reachedEnd) {
                 // Finish on the main thread, where the UI callbacks belong.
@@ -172,8 +215,11 @@ public final class SongPlayer {
             noteDurationMs = 0L;
             audioUri = null;
             audioBeats = Collections.emptyList();
+            audioEnvelope = new int[0];
             audioDurationMs = 0L;
             nextBeatIndex = 0;
+            nextChunkFrame = -1;
+            lastMusicVisualMs = 0L;
             lastAudioPositionMs = 0L;
             releaseMediaPlayer();
             this.song = song;
@@ -185,7 +231,7 @@ public final class SongPlayer {
      * Loads an audio file and its beat list. The media player prepares in the background.
      * Call {@link #stop()} first if another track is active.
      */
-    public void setAudioTrack(Uri uri, List<Beat> beats, long durationMs) {
+    public void setAudioTrack(Uri uri, List<Beat> beats, long durationMs, int[] envelope) {
         removeAudioTicker();
         handler.removeCallbacksAndMessages(null);
         synchronized (audioLock) {
@@ -197,12 +243,44 @@ public final class SongPlayer {
             noteDurationMs = 0L;
             audioUri = uri;
             audioBeats = beats == null ? Collections.emptyList() : beats;
+            audioEnvelope = envelope == null ? new int[0] : envelope;
             audioDurationMs = Math.max(1L, durationMs);
             nextBeatIndex = 0;
+            nextChunkFrame = -1;
+            lastMusicVisualMs = 0L;
             lastAudioPositionMs = 0L;
             prepareAudio();
         }
         cancelVibration();
+    }
+
+    /** Switches between beat pulses and full-music vibration. Safe while playing. */
+    public void setAudioVibeMode(int mode) {
+        int m = mode == VIBE_MUSIC ? VIBE_MUSIC : VIBE_BEATS;
+        boolean changed = vibeMode != m;
+        vibeMode = m;
+        if (!audioMode || !changed) {
+            return;
+        }
+        synchronized (audioLock) {
+            cancelVibration();
+            if (mediaPlayer != null && mediaPrepared) {
+                int position;
+                try {
+                    position = mediaPlayer.getCurrentPosition();
+                } catch (Throwable t) {
+                    position = (int) lastAudioPositionMs;
+                }
+                lastAudioPositionMs = position;
+                nextBeatIndex = firstBeatAtOrAfter(position + AUDIO_LOOKAHEAD_MS);
+                nextChunkFrame = -1;
+                lastMusicVisualMs = 0L;
+            }
+        }
+    }
+
+    public int getAudioVibeMode() {
+        return vibeMode;
     }
 
     public void setSpeed(float speed) {
@@ -272,6 +350,8 @@ public final class SongPlayer {
             noteDurationMs = 0L;
             pendingAudioPlay = false;
             nextBeatIndex = 0;
+            nextChunkFrame = -1;
+            lastMusicVisualMs = 0L;
             lastAudioPositionMs = 0L;
             if (audioMode && mediaPlayer != null && mediaPrepared) {
                 try {
@@ -297,6 +377,9 @@ public final class SongPlayer {
             state = State.STOPPED;
             pendingAudioPlay = false;
             audioMode = false;
+            nextChunkFrame = -1;
+            lastMusicVisualMs = 0L;
+            audioEnvelope = new int[0];
             releaseMediaPlayer();
             if (audioThread != null) {
                 audioThread.quitSafely();
@@ -312,7 +395,14 @@ public final class SongPlayer {
         boolean started = false;
         boolean failed = false;
         synchronized (audioLock) {
-            if (!audioMode || audioBeats.isEmpty() || audioUri == null) {
+            if (!audioMode || audioUri == null) {
+                return false;
+            }
+            if (vibeMode == VIBE_MUSIC) {
+                if (audioEnvelope == null || audioEnvelope.length == 0) {
+                    return false;
+                }
+            } else if (audioBeats.isEmpty()) {
                 return false;
             }
             if (state == State.PLAYING) {
@@ -430,6 +520,8 @@ public final class SongPlayer {
         }
         state = State.PLAYING;
         lastAudioPositionMs = Math.max(0L, mediaPlayer.getCurrentPosition());
+        nextChunkFrame = -1;
+        lastMusicVisualMs = 0L;
         ensureAudioThread();
         removeAudioTicker();
         if (audioHandler != null) {
@@ -455,6 +547,8 @@ public final class SongPlayer {
             }
             lastAudioPositionMs = Math.max(0, position);
             nextBeatIndex = firstBeatAtOrAfter(lastAudioPositionMs + 10L);
+            nextChunkFrame = -1;
+            lastMusicVisualMs = 0L;
             state = State.PAUSED;
         }
         listener.onStateChanged(State.PAUSED);
@@ -469,6 +563,8 @@ public final class SongPlayer {
             cancelVibration();
             state = State.STOPPED;
             nextBeatIndex = 0;
+            nextChunkFrame = -1;
+            lastMusicVisualMs = 0L;
             lastAudioPositionMs = 0L;
             pendingAudioPlay = false;
             if (mediaPlayer != null) {
@@ -507,6 +603,45 @@ public final class SongPlayer {
                 listener.onBeat(s, visualAmplitude);
             }
         });
+    }
+
+    /** Caller must hold {@link #audioLock}. Starts one waveform chunk and returns the next frame. */
+    private int startMusicChunk(int startFrame) {
+        int[] env = audioEnvelope;
+        int length = env == null ? 0 : env.length;
+        if (startFrame >= length) {
+            return length;
+        }
+        int count = Math.min(MUSIC_CHUNK_FRAMES, length - startFrame);
+        long[] timings = new long[count + 1];
+        int[] amplitudes = new int[count];
+        timings[0] = 0L;
+        float drive = strength;
+        for (int i = 0; i < count; i++) {
+            timings[i + 1] = MUSIC_FRAME_MS;
+            int level = env[startFrame + i];
+            if (hasAmplitude) {
+                amplitudes[i] = clamp(Math.round(level * drive), 0, 255);
+            } else {
+                amplitudes[i] = level > 0 ? VibrationEffect.DEFAULT_AMPLITUDE : 0;
+            }
+        }
+        try {
+            vibrator.vibrate(VibrationEffect.createWaveform(timings, amplitudes, -1));
+        } catch (Throwable ignored) {
+            // Some vendor ROMs can reject a request while haptics are disabled.
+        }
+        return startFrame + count;
+    }
+
+    /** Caller must hold {@link #audioLock}. */
+    private int envelopeFrameAt(int positionMs) {
+        int length = audioEnvelope == null ? 0 : audioEnvelope.length;
+        if (length == 0 || positionMs <= 0) {
+            return 0;
+        }
+        int frame = (int) (positionMs / MUSIC_FRAME_MS);
+        return Math.max(0, Math.min(length, frame));
     }
 
     /** Caller must hold {@link #audioLock}. */

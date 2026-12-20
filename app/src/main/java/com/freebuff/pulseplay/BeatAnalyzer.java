@@ -31,24 +31,28 @@ public final class BeatAnalyzer {
         public final long durationMs;
         public final String error;
         public final boolean cancelled;
+        /** Loudness of the whole music for each 20 ms frame, 0 (silence) to 255 (loudest). */
+        public final int[] envelope;
 
-        private Result(List<Beat> beats, long durationMs, String error, boolean cancelled) {
+        private Result(List<Beat> beats, long durationMs, String error, boolean cancelled,
+                       int[] envelope) {
             this.beats = beats;
             this.durationMs = durationMs;
             this.error = error;
             this.cancelled = cancelled;
+            this.envelope = envelope == null ? new int[0] : envelope;
         }
 
-        static Result ok(List<Beat> beats, long durationMs) {
-            return new Result(beats, durationMs, null, false);
+        static Result ok(List<Beat> beats, long durationMs, int[] envelope) {
+            return new Result(beats, durationMs, null, false, envelope);
         }
 
         static Result error(String message) {
-            return new Result(Collections.emptyList(), 0L, message, false);
+            return new Result(Collections.emptyList(), 0L, message, false, null);
         }
 
         static Result cancelled() {
-            return new Result(Collections.emptyList(), 0L, null, true);
+            return new Result(Collections.emptyList(), 0L, null, true, null);
         }
     }
 
@@ -206,7 +210,8 @@ public final class BeatAnalyzer {
             }
 
             List<Beat> beats = pickBeats(acc.lowRms, acc.fullRms, durationMs);
-            return Result.ok(beats, durationMs);
+            int[] envelope = buildEnvelope(acc.fullRms);
+            return Result.ok(beats, durationMs, envelope);
         } catch (Throwable t) {
             if (cancel != null && cancel.get()) {
                 return Result.cancelled();
@@ -347,6 +352,41 @@ public final class BeatAnalyzer {
             beats.add(new Beat(timeMs, strength));
         }
         return beats;
+    }
+
+    /**
+     * Builds the loudness envelope of the whole audio (every sound, not only beats).
+     * Each value is scaled so that the loud parts reach the full motor drive.
+     */
+    static int[] buildEnvelope(List<Float> fullRms) {
+        int n = fullRms.size();
+        int[] envelope = new int[n];
+        if (n == 0) {
+            return envelope;
+        }
+        float[] sorted = new float[n];
+        for (int i = 0; i < n; i++) {
+            float value = fullRms.get(i);
+            sorted[i] = value >= 0f ? value : 0f;
+        }
+        Arrays.sort(sorted);
+        float reference = sorted[Math.max(0, (int) (n * 0.95f) - 1)];
+        if (reference <= 1e-5f) {
+            return envelope;
+        }
+        for (int i = 0; i < n; i++) {
+            float norm = Math.max(0f, fullRms.get(i) / reference);
+            if (norm > 1f) {
+                norm = 1f;
+            }
+            // A gentle curve keeps quiet passages feelable too.
+            int amp = Math.round(255f * (float) Math.pow(norm, 0.60));
+            if (amp < 4) {
+                amp = 0;
+            }
+            envelope[i] = Math.max(0, Math.min(255, amp));
+        }
+        return envelope;
     }
 
     /** Collects short-time energy frames from decoded PCM. */

@@ -59,12 +59,14 @@ public final class MainActivity extends Activity {
         final String name;
         final List<Beat> beats;
         final long durationMs;
+        final int[] envelope;
 
-        AudioTrackData(Uri uri, String name, List<Beat> beats, long durationMs) {
+        AudioTrackData(Uri uri, String name, List<Beat> beats, long durationMs, int[] envelope) {
             this.uri = uri;
             this.name = name;
             this.beats = beats;
             this.durationMs = durationMs;
+            this.envelope = envelope == null ? new int[0] : envelope;
         }
     }
 
@@ -94,6 +96,9 @@ public final class MainActivity extends Activity {
     private TextView audioNameView;
     private TextView audioInfoView;
     private TextView audioPickBtn;
+    private View vibeRow;
+    private TextView vibeBeatsChip;
+    private TextView vibeMusicChip;
 
     private SongPlayer player;
     private AudioTrackData audioTrack;
@@ -106,6 +111,7 @@ public final class MainActivity extends Activity {
     private boolean resumed = false;
     private float speed = 1.0f;
     private float strength = 0.85f;
+    private int audioVibeMode = SongPlayer.VIBE_MUSIC;
 
     private final SongPlayer.Listener playerListener = new SongPlayer.Listener() {
         @Override
@@ -124,7 +130,9 @@ public final class MainActivity extends Activity {
 
         @Override
         public void onBeat(float strength, int visualAmplitude) {
-            orb.pulse(visualAmplitude, "BEAT");
+            String label = player != null && player.getAudioVibeMode() == SongPlayer.VIBE_MUSIC
+                    ? "MUSIC" : "BEAT";
+            orb.pulse(visualAmplitude, label);
         }
 
         @Override
@@ -444,7 +452,57 @@ public final class MainActivity extends Activity {
         });
         panel.addView(strengthBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(34)));
+        panel.addView(buildVibeRow());
         return panel;
+    }
+
+    private View buildVibeRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setVisibility(View.GONE);
+
+        TextView label = makeText("VIBRATION", 9.5f, COLOR_LABEL,
+                Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        label.setLetterSpacing(0.20f);
+        row.addView(label, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Typeface medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+        vibeBeatsChip = makeText("BEATS", 10f, 0xFFE8ECFF, medium);
+        vibeBeatsChip.setLetterSpacing(0.08f);
+        vibeBeatsChip.setGravity(Gravity.CENTER);
+        vibeBeatsChip.setSingleLine(true);
+        vibeBeatsChip.setPadding(dp(14), 0, dp(14), 0);
+        vibeBeatsChip.setClickable(true);
+        vibeBeatsChip.setFocusable(true);
+        vibeBeatsChip.setHapticFeedbackEnabled(false);
+        vibeBeatsChip.setOnClickListener(v -> onVibeModeClicked(SongPlayer.VIBE_BEATS));
+        LinearLayout.LayoutParams beatsLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(32));
+        beatsLp.leftMargin = dp(8);
+        row.addView(vibeBeatsChip, beatsLp);
+
+        vibeMusicChip = makeText("MUSIC", 10f, 0xFFE8ECFF, medium);
+        vibeMusicChip.setLetterSpacing(0.08f);
+        vibeMusicChip.setGravity(Gravity.CENTER);
+        vibeMusicChip.setSingleLine(true);
+        vibeMusicChip.setPadding(dp(14), 0, dp(14), 0);
+        vibeMusicChip.setClickable(true);
+        vibeMusicChip.setFocusable(true);
+        vibeMusicChip.setHapticFeedbackEnabled(false);
+        vibeMusicChip.setOnClickListener(v -> onVibeModeClicked(SongPlayer.VIBE_MUSIC));
+        LinearLayout.LayoutParams musicLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(32));
+        musicLp.leftMargin = dp(6);
+        row.addView(vibeMusicChip, musicLp);
+
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rowLp.topMargin = dp(2);
+        row.setLayoutParams(rowLp);
+        vibeRow = row;
+        return row;
     }
 
     private View buildTrackSection() {
@@ -519,7 +577,7 @@ public final class MainActivity extends Activity {
         label.setLetterSpacing(0.20f);
         texts.addView(label);
 
-        audioNameView = makeText("Play the beat of your own song", 13f, COLOR_WHITE,
+        audioNameView = makeText("Turn your music into vibration", 13f, COLOR_WHITE,
                 Typeface.create("sans-serif-medium", Typeface.NORMAL));
         audioNameView.setSingleLine(true);
         audioNameView.setEllipsize(TextUtils.TruncateAt.END);
@@ -528,7 +586,7 @@ public final class MainActivity extends Activity {
         nameLp.topMargin = dp(3);
         texts.addView(audioNameView, nameLp);
 
-        audioInfoView = makeText("Pick an audio file. We find its beat.", 10.5f, COLOR_MUTED,
+        audioInfoView = makeText("Pick an audio file. We follow its sound.", 10.5f, COLOR_MUTED,
                 Typeface.create("sans-serif", Typeface.NORMAL));
         audioInfoView.setSingleLine(true);
         audioInfoView.setEllipsize(TextUtils.TruncateAt.END);
@@ -747,15 +805,23 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, result.error, Toast.LENGTH_LONG).show();
             return;
         }
-        if (result.beats.size() < 4) {
+        int[] envelope = result.envelope == null ? new int[0] : result.envelope;
+        boolean hasSound = false;
+        for (int value : envelope) {
+            if (value > 0) {
+                hasSound = true;
+                break;
+            }
+        }
+        if (result.beats.size() < 4 && !hasSound) {
             setAnalyzingUi(false);
-            audioNameView.setText("No clear beat found");
-            audioInfoView.setText("Try a song with drums or a steady rhythm.");
-            Toast.makeText(this, "No clear beat found in this file. Try another song.",
-                    Toast.LENGTH_LONG).show();
+            audioNameView.setText("Could not use this file");
+            audioInfoView.setText("This file has no sound to vibrate.");
+            Toast.makeText(this, "This file has no sound to vibrate.", Toast.LENGTH_LONG).show();
             return;
         }
-        AudioTrackData data = new AudioTrackData(uri, name, result.beats, result.durationMs);
+        AudioTrackData data = new AudioTrackData(uri, name, result.beats, result.durationMs,
+                envelope);
         loadAudioTrack(data);
     }
 
@@ -768,7 +834,6 @@ public final class MainActivity extends Activity {
             trackCountView.setText((songs.size() + 1) + " TRACKS");
         }
         audioNameView.setText(data.name);
-        audioInfoView.setText(data.beats.size() + " beats · " + formatTime(data.durationMs / 1000.0));
         setAnalyzingUi(false);
         selectTrack(songs.size(), true);
     }
@@ -825,7 +890,11 @@ public final class MainActivity extends Activity {
         if (!player.hasVibrator()) {
             hintView.setText("This phone has no vibration motor, so tracks cannot be played.");
         } else if (isAudioSelected()) {
-            hintView.setText("Your audio plays in sync with the pulses. Tempo is fixed so the pulses stay on the beat.");
+            if (audioVibeMode == SongPlayer.VIBE_MUSIC) {
+                hintView.setText("The vibration follows the whole song, not just the beat. Put the phone on a table to make it louder.");
+            } else {
+                hintView.setText("Each beat of your audio makes one pulse. Tempo is fixed so the pulses stay on the beat.");
+            }
         } else {
             hintView.setText("Tap the orb to play or pause. If nothing vibrates, check that vibration is on in your phone settings.");
         }
@@ -952,6 +1021,7 @@ public final class MainActivity extends Activity {
         orb.setState(VibeOrbView.State.READY);
         playBtn.setIcon(IconButtonView.PLAY);
         setTempoEnabled(true);
+        updateVibeModeUi();
         applyAccentUi(!uiInitialized);
         uiInitialized = true;
         updateHint();
@@ -968,20 +1038,24 @@ public final class MainActivity extends Activity {
             return;
         }
         songIndex = songs.size();
-        player.setAudioTrack(audioTrack.uri, audioTrack.beats, audioTrack.durationMs);
+        boolean canBeats = audioTrack.beats.size() >= 4;
+        if (!canBeats) {
+            audioVibeMode = SongPlayer.VIBE_MUSIC;
+        }
+        player.setAudioVibeMode(audioVibeMode);
+        player.setAudioTrack(audioTrack.uri, audioTrack.beats, audioTrack.durationMs,
+                audioTrack.envelope);
         finished = false;
 
         titleView.setText(audioTrack.name);
-        composerView.setText("YOUR AUDIO · " + audioTrack.beats.size() + " BEATS");
         progressBar.setProgress(0f);
         orb.setProgress(0f);
         orb.setState(VibeOrbView.State.READY);
-        orb.setMainText("BEAT");
         playBtn.setIcon(IconButtonView.PLAY);
         setTempoEnabled(false);
         applyAccentUi(!uiInitialized);
         uiInitialized = true;
-        updateHint();
+        updateAudioLabels();
         updateTimeLabel(0f);
         scrollChipIntoView(songIndex);
 
@@ -1005,6 +1079,76 @@ public final class MainActivity extends Activity {
             }
             chipScroll.smoothScrollTo(Math.max(0, Math.min(max, target)), 0);
         });
+    }
+
+    private void updateAudioLabels() {
+        if (audioTrack == null) {
+            return;
+        }
+        boolean music = audioVibeMode == SongPlayer.VIBE_MUSIC;
+        String time = formatTime(audioTrack.durationMs / 1000.0);
+        composerView.setText(music
+                ? "YOUR AUDIO · FULL MUSIC"
+                : "YOUR AUDIO · " + audioTrack.beats.size() + " BEATS");
+        audioInfoView.setText(music
+                ? "Full music · " + time
+                : audioTrack.beats.size() + " beats · " + time);
+        orb.setMainText(music ? "MUSIC" : "BEAT");
+        updateVibeModeUi();
+        updateHint();
+    }
+
+    private void updateVibeModeUi() {
+        if (vibeRow == null) {
+            return;
+        }
+        boolean audio = isAudioSelected();
+        vibeRow.setVisibility(audio ? View.VISIBLE : View.GONE);
+        if (!audio) {
+            return;
+        }
+        boolean canBeats = audioTrack != null && audioTrack.beats.size() >= 4;
+        if (!canBeats) {
+            audioVibeMode = SongPlayer.VIBE_MUSIC;
+        }
+        styleVibeChip(vibeBeatsChip, audioVibeMode == SongPlayer.VIBE_BEATS, canBeats);
+        styleVibeChip(vibeMusicChip, audioVibeMode == SongPlayer.VIBE_MUSIC, true);
+    }
+
+    private void styleVibeChip(TextView chip, boolean selected, boolean enabled) {
+        if (chip == null) {
+            return;
+        }
+        chip.setEnabled(enabled);
+        chip.setAlpha(enabled ? 1f : 0.35f);
+        if (selected) {
+            chip.setBackground(roundedGradient(AUDIO_ACCENT_1, AUDIO_ACCENT_2, 40f));
+            chip.setTextColor(COLOR_DARK);
+            chip.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        } else {
+            chip.setBackground(rounded(0x14FFFFFF, 40f, COLOR_STROKE, 1f));
+            chip.setTextColor(0xFFE8ECFF);
+            chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        }
+    }
+
+    private void onVibeModeClicked(int mode) {
+        if (!isAudioSelected()) {
+            return;
+        }
+        if (mode == SongPlayer.VIBE_BEATS
+                && (audioTrack == null || audioTrack.beats.size() < 4)) {
+            Toast.makeText(this, "No clear beat found in this file.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (audioVibeMode == mode) {
+            return;
+        }
+        audioVibeMode = mode;
+        if (player != null) {
+            player.setAudioVibeMode(mode);
+        }
+        updateAudioLabels();
     }
 
     private void applySpeed(int progress) {
@@ -1090,7 +1234,7 @@ public final class MainActivity extends Activity {
                 playBtn.setIcon(IconButtonView.PAUSE);
                 orb.setState(VibeOrbView.State.PLAYING);
                 if (isAudioSelected()) {
-                    orb.setMainText("BEAT");
+                    orb.setMainText(audioVibeMode == SongPlayer.VIBE_MUSIC ? "MUSIC" : "BEAT");
                 }
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 progressBar.setProgress(progress);
